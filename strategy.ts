@@ -91,6 +91,18 @@ export interface Params {
   maxEntriesPerCoin: number;
   /** Slots to wait after an exit before the same coin may be bought again. */
   cooldownSlots: number;
+  /** Add to a winning position: buy more while it is up at least addTrigger. */
+  pyramid: boolean;
+  /** Position value over cost at which an add is allowed. */
+  addTrigger: number;
+  /** SOL per add-on buy (the 1%-of-reserve cap still applies). */
+  addStakeSol: number;
+  /** Most SOL invested in one coin in total. */
+  maxInvestedSol: number;
+  /** Most add-on buys per position. */
+  maxAdds: number;
+  /** Slots between buys on the same coin. */
+  addMinSlots: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -102,32 +114,38 @@ export const DEFAULT_PARAMS: Params = {
   maxRealSol: 40,
   maxDevBuySol: 2,
   minDevBuySol: 0,
-  minBuyers: 3,
+  minBuyers: 4,
   maxBuyers: 7,
-  minBuys: 4,
-  minBuySellRatio: 1.5,
-  maxTopBuyerShare: 0.6,
+  minBuys: 6,
+  minBuySellRatio: 3,
+  maxTopBuyerShare: 0.5,
   minRunup: 1.15,
   maxRunup: 1.45,
   flowWindow: 8,
   minFlowSol: 0.02,
   maxFlowSol: 1e9,
   minFlowBuyers: 2,
-  takeProfit: 0.25,
-  stopLoss: 0.25,
+  takeProfit: 0.2,
+  stopLoss: 0.2,
   trailArm: 0.12,
   trail: 0.1,
-  maxHoldSlots: 30,
+  maxHoldSlots: 45,
   staleSlots: 400,
   exitOnDevSell: true,
   buySlipBps: 10_000,
-  targetCoins: 25,
-  targetFills: 100,
+  targetCoins: 30,
+  targetFills: 0,
   paceSeconds: 21_600,
   probeSol: 0.012,
   maxProbes: 1,
   maxEntriesPerCoin: 1,
   cooldownSlots: 150,
+  pyramid: false,
+  addTrigger: 1.1,
+  addStakeSol: 0.06,
+  maxInvestedSol: 0.18,
+  maxAdds: 2,
+  addMinSlots: 2,
 };
 
 const LAMPORTS = 1e9;
@@ -171,6 +189,15 @@ interface OpenPosition {
   selling: boolean;
 }
 
+interface SentBuy {
+  /** SOL sent in buys for this coin so far (decision-time amounts). */
+  invested: number;
+  /** Add-on buys sent. */
+  adds: number;
+  /** Slot of the last buy sent. */
+  lastBuySlot: number;
+}
+
 /** What selling `tokens` against (vq, vt) would pay, after curve fees. */
 function sellValueSol(tokens: bigint, vq: bigint, vt: bigint): number {
   if (tokens <= 0n || vt <= 0n) return 0;
@@ -181,6 +208,8 @@ function sellValueSol(tokens: bigint, vq: bigint, vt: bigint): number {
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const books = new Map<Pubkey, CoinBook>();
   const open = new Map<Pubkey, OpenPosition>();
+  /** Buys sent per coin, for pyramid sizing (cleared when the position closes). */
+  const sent = new Map<Pubkey, SentBuy>();
   /** Probe mints currently in a buy-then-sell round trip. */
   const probes = new Set<Pubkey>();
   let myFills = 0;
@@ -296,11 +325,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             // exit bookkeeping is done the same way.
             probes.delete(f.mint);
             open.delete(f.mint);
+            sent.delete(f.mint);
           }
         }
         if (f.client_id.startsWith('_')) {
           open.delete(f.mint);
           probes.delete(f.mint);
+          sent.delete(f.mint);
         }
       }
 
@@ -360,6 +391,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
+      // A probe whose buy was rejected or failed never lands a position: drop it
+      // so pacing can try another coin instead of waiting on it forever.
+      for (const mint of [...probes]) {
+        if (!state.positions.has(mint) && !pendingBuy.has(mint) && !pendingSell.has(mint)) probes.delete(mint);
+      }
+
       // Probe exits: sell the whole probe as soon as its buy has landed.
       for (const mint of [...probes]) {
         if (orders.length >= cap) break;
@@ -397,6 +434,46 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         openSlots -= 1;
         b.entries += 1;
         b.done = true;
+        sent.set(mint, { invested: amount, adds: 0, lastBuySlot: now });
+      }
+
+      // Pyramid into winners only: a held position that is already up, with fresh
+      // buy flow still arriving and room under the per-coin investment cap, gets
+      // another tranche. Losers never get more capital.
+      if (p.pyramid) {
+        for (const [mint, pos] of state.positions) {
+          if (orders.length >= cap) break;
+          if (pendingBuy.has(mint) || pendingSell.has(mint) || probes.has(mint)) continue;
+          const b = books.get(mint);
+          const res = reservesOf(mint);
+          const s = sent.get(mint);
+          if (b === undefined || res === null || s === undefined) continue;
+          if (s.adds >= p.maxAdds || s.invested >= p.maxInvestedSol) continue;
+          if (now - s.lastBuySlot < p.addMinSlots) continue;
+          const value = sellValueSol(pos.token_amount, res.vq, res.vt) - txSol;
+          const cost = Number(pos.cost_lamports) / LAMPORTS + txSol;
+          if (cost <= 0 || value < cost * p.addTrigger) continue;
+          const flow = recentFlow(b, now, p.flowWindow);
+          if (flow.net < p.minFlowSol) continue;
+          const curve = state.curves.get(mint);
+          if (curve === undefined || curve.complete) continue;
+          const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
+          if (rqSol < p.minRealSol || rqSol > p.maxRealSol) continue;
+          const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
+          let amount = Math.min(capSol, p.addStakeSol, p.maxInvestedSol - s.invested);
+          if (amount > free - txSol) amount = free - txSol;
+          if (amount < p.minBuySol) continue;
+          orders.push({
+            side: 'buy',
+            mint,
+            quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
+            max_slippage_bps: p.buySlipBps,
+          });
+          free -= amount + txSol;
+          s.invested += amount;
+          s.adds += 1;
+          s.lastBuySlot = now;
+        }
       }
 
       // Guardrail pacing: if filled coins or fills lag the window's pace, open a

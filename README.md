@@ -16,9 +16,9 @@ the creator holding instead of dumping, fresh buy flow still arriving, and a pri
 that has neither dumped nor already mooned. It bets a small fixed stake
 (0.06 SOL) on each qualifying coin and gets out fast:
 
-- **Take profit** at +25% over cost, **stop loss** at −12%.
+- **Take profit** at +20% over cost, **stop loss** at −20%.
 - **Trailing stop**: once a position is up 12%, sell on a 10% pullback from its best value.
-- **Time limit**: sell after 60 slots held, whatever the price.
+- **Time limit**: sell after 45 slots held, whatever the price.
 - **Creator sell** or a stale tape exits the position at once.
 - One entry per coin, no pyramiding.
 
